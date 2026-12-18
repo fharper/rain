@@ -14,6 +14,12 @@ brew install fharper/tap/rain
 
 Rain isn't notarized, so macOS blocks its first launch. To allow it, open System Settings > Privacy & Security and click Open Anyway.
 
+## Usage
+
+Click the droplet in the menubar to start the rain, and click it again to stop it. Right-click it to quit.
+
+![Rain droplet icon in the macOS menubar, with its right-click menu showing Quit](img/menubar.png)
+
 ## Credits
 
 Sound from [Rainstorm Sounds for Relaxing, Focus or Deep Sleep | Nature White Noise | 8 Hour Video](https://www.youtube.com/watch?v=yIQd2Ya0Ziw) - I took one loop.
