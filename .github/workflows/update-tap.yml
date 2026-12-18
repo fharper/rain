@@ -1,0 +1,128 @@
+---
+name: Update the Homebrew Tap
+on:
+  release:
+    types: [released]
+
+permissions:
+  contents: read
+
+env:
+  TAP_REPO: homebrew-tap
+  CASK: Casks/rain.rb
+  ASSET: rain.app.zip
+  EMAIL_FROM: Rain <rain@notify.fred.dev>
+
+jobs:
+  update-tap:
+    runs-on: ubuntu-latest
+    steps:
+
+      - name: Download the release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ASSET" --dir "$RUNNER_TEMP"
+
+      # Commit the new version, sha256 and download URL to a branch of the tap, then open a pull request
+      - name: Open a pull request in the tap
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+          RELEASE_URL: ${{ github.event.release.html_url }}
+        run: |
+          tap="$GITHUB_REPOSITORY_OWNER/$TAP_REPO"
+          name=$(basename "$CASK" .rb)
+          version="${TAG#v}"
+          prefix="${TAG%"$version"}"
+          sha256=$(sha256sum "$RUNNER_TEMP/$ASSET" | cut -d ' ' -f 1)
+          branch="update-$name-$version"
+
+          gh api "repos/$tap/contents/$CASK" > "$RUNNER_TEMP/cask.json"
+          jq -r .content "$RUNNER_TEMP/cask.json" | base64 -d > "$RUNNER_TEMP/old.rb"
+          sed -E \
+            -e "s/^  version \".*\"$/  version \"$version\"/" \
+            -e "s/^  sha256 \".*\"$/  sha256 \"$sha256\"/" \
+            -e "s|/releases/download/v?#\{version\}/|/releases/download/$prefix#{version}/|" \
+            "$RUNNER_TEMP/old.rb" > "$RUNNER_TEMP/new.rb"
+
+          if ! grep -q "^  version \"$version\"$" "$RUNNER_TEMP/new.rb" || ! grep -q "^  sha256 \"$sha256\"$" "$RUNNER_TEMP/new.rb"; then
+            echo "::error::Couldn't find the version or sha256 line in $CASK of $tap"
+            exit 1
+          fi
+
+          if cmp -s "$RUNNER_TEMP/old.rb" "$RUNNER_TEMP/new.rb"; then
+            echo "$tap already has $name $version"
+            exit 0
+          fi
+
+          if gh api "repos/$tap/branches/$branch" --silent 2> /dev/null; then
+            echo "::error::The branch $branch already exists in $tap. Merge or close its pull request, delete the branch, then re-run this job."
+            exit 1
+          fi
+
+          base=$(gh api "repos/$tap" --jq .default_branch)
+          base_sha=$(gh api "repos/$tap/git/ref/heads/$base" --jq .object.sha)
+          gh api "repos/$tap/git/refs" -f ref="refs/heads/$branch" -f sha="$base_sha" --silent
+          # GraphQL, not the contents API, so GitHub signs the commit
+          jq -n \
+            --arg repo "$tap" \
+            --arg branch "$branch" \
+            --arg head "$base_sha" \
+            --arg message "update $name to $version" \
+            --arg path "$CASK" \
+            --arg contents "$(base64 -w 0 "$RUNNER_TEMP/new.rb")" \
+            '{
+              query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+              variables: {input: {
+                branch: {repositoryNameWithOwner: $repo, branchName: $branch},
+                expectedHeadOid: $head,
+                message: {headline: $message},
+                fileChanges: {additions: [{path: $path, contents: $contents}]}
+              }}
+            }' \
+            | gh api graphql --input - --silent
+          url=$(gh api "repos/$tap/pulls" \
+            -f title="update $name to $version" \
+            -f head="$branch" \
+            -f base="$base" \
+            -f body="Release: $RELEASE_URL" \
+            --jq .html_url)
+          echo "$url"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      # Email the pull request to merge, or the failed run
+      - name: Email the result
+        if: failure() || steps.pr.outputs.url != ''
+        env:
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          TAG: ${{ github.event.release.tag_name }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$RESEND_API_KEY" ] || [ -z "$EMAIL_TO" ]; then
+            echo "::error::Add the RESEND_API_KEY and EMAIL_TO secrets to $GITHUB_REPOSITORY to get this email"
+            exit 1
+          fi
+
+          name=$(basename "$CASK" .rb)
+          if [ -n "$PR_URL" ]; then
+            subject="Merge the $name $TAG update in $TAP_REPO"
+            text="The $name $TAG release opened this pull request:"$'\n'"$PR_URL"$'\n\n'"Merge it once its checks pass."
+          else
+            subject="The $name $TAG update of $TAP_REPO failed"
+            text="See what went wrong:"$'\n'"$RUN_URL"
+          fi
+
+          jq -n \
+            --arg from "$EMAIL_FROM" \
+            --arg to "$EMAIL_TO" \
+            --arg subject "$subject" \
+            --arg text "$text" \
+            '{from: $from, to: [$to], subject: $subject, text: $text}' \
+            | curl --silent --show-error --fail-with-body https://api.resend.com/emails \
+              -H "Authorization: Bearer $RESEND_API_KEY" \
+              -H "Content-Type: application/json" \
+              --data @-
