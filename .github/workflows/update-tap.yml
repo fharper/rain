@@ -12,6 +12,7 @@ env:
   CASK: Casks/rain.rb
   ASSET: rain.app.zip
   EMAIL_FROM: Rain <rain@notify.fred.dev>
+  CHECKS_MINUTES: 30
 
 jobs:
   update-tap:
@@ -92,7 +93,37 @@ jobs:
           echo "$url"
           echo "url=$url" >> "$GITHUB_OUTPUT"
 
-      # Email the pull request to merge, or the failed run
+      # Wait for the pull request's checks, so the email says whether it's ready to merge
+      - name: Wait for the checks in the tap
+        id: checks
+        if: steps.pr.outputs.url != ''
+        timeout-minutes: 35
+        env:
+          GH_TOKEN: ${{ secrets.TAP_TOKEN }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+        run: |
+          result="timeout"
+          for _ in $(seq "$((CHECKS_MINUTES * 4))"); do
+            sleep 15
+            # gh errors with "no checks reported" until the first check shows up
+            if ! buckets=$(gh pr checks "$PR_URL" --json bucket --jq '.[].bucket' 2> "$RUNNER_TEMP/checks.err"); then
+              grep -q "^no checks reported" "$RUNNER_TEMP/checks.err" || cat "$RUNNER_TEMP/checks.err" >&2
+              continue
+            fi
+            if grep -qxE "fail|cancel" <<< "$buckets"; then
+              result="failed"
+              break
+            fi
+            # Keep waiting while a check is pending, or while only skipped ones have shown up
+            if ! grep -qx pending <<< "$buckets" && grep -qx pass <<< "$buckets"; then
+              result="passed"
+              break
+            fi
+          done
+          echo "Checks: $result"
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+
+      # Email whether the pull request is ready to merge, or the failed run
       - name: Email the result
         if: failure() || steps.pr.outputs.url != ''
         env:
@@ -100,6 +131,7 @@ jobs:
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
           TAG: ${{ github.event.release.tag_name }}
           PR_URL: ${{ steps.pr.outputs.url }}
+          CHECKS: ${{ steps.checks.outputs.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           if [ -z "$RESEND_API_KEY" ] || [ -z "$EMAIL_TO" ]; then
@@ -108,13 +140,24 @@ jobs:
           fi
 
           name=$(basename "$CASK" .rb)
-          if [ -n "$PR_URL" ]; then
-            subject="Merge the $name $TAG update in $TAP_REPO"
-            text="The $name $TAG release opened this pull request:"$'\n'"$PR_URL"$'\n\n'"Merge it once its checks pass."
-          else
-            subject="The $name $TAG update of $TAP_REPO failed"
-            text="See what went wrong:"$'\n'"$RUN_URL"
-          fi
+          opened="The $name $TAG release opened this pull request"
+          case "$CHECKS" in
+            passed)
+              subject="Merge the $name $TAG update in $TAP_REPO"
+              text="$opened, and its checks passed:"$'\n'"$PR_URL" ;;
+            failed)
+              subject="The $name $TAG update in $TAP_REPO failed its checks"
+              text="$opened, but some of its checks failed:"$'\n'"$PR_URL" ;;
+            timeout)
+              subject="The $name $TAG update in $TAP_REPO is still being checked"
+              text="$opened, but its checks were still running after $CHECKS_MINUTES minutes:"$'\n'"$PR_URL" ;;
+            *)
+              subject="The $name $TAG update of $TAP_REPO failed"
+              text="See what went wrong:"$'\n'"$RUN_URL"
+              if [ -n "$PR_URL" ]; then
+                text+=$'\n\n'"$opened:"$'\n'"$PR_URL"
+              fi ;;
+          esac
 
           jq -n \
             --arg from "$EMAIL_FROM" \
